@@ -1,0 +1,254 @@
+name: Bit Dev APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    # Commit chi dung vao workflow, tai lieu, zip hay yml khong con tu dong build + dang Releases nua
+    # (truoc day moi lan tai mot file workflow len main la ra mot ban APK moi). Muon build thi bam Run workflow.
+    paths-ignore:
+      - '.github/**'
+      - '**.md'
+      - '**.zip'
+      - '**.yml'
+
+permissions:
+  contents: write
+
+# Cung nhom voi automix-manual-mix: hai workflow nay cung dang len Releases va cung tinh "so ban ke tiep",
+# nen phai chay lan luot, khong chay song song (neu khong co the cung chon mot so ban va de len nhau).
+concurrency:
+  group: bit-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      BIT_DEV_BUILD: 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: gradle
+
+      # Cac tinh nang Automix / man hinh khoa / AI DJ / chinh tay diem mix KHONG nam trong main: chung nam trong
+      # patch cua workflow automix-all-in-one va automix-manual-mix. Buoc nay dung lai dung chuoi do truoc khi build,
+      # nen ban APK nay co du: all-in-one + dong trang thai loop mix, gom cai dat va chinh tay diem mix.
+      - name: Automix features (dung lai tu workflow automix-*)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob, os, subprocess, sys
+          try:
+              import yaml
+          except ImportError:
+              subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "--break-system-packages", "pyyaml"])
+              import yaml
+
+          def title(p):
+              for line in open(p, encoding="utf8", errors="replace"):
+                  if line.startswith("name:"):
+                      return line
+              return ""
+
+          def text(p):
+              return open(p, encoding="utf8", errors="replace").read()
+
+          wf = glob.glob(".github/workflows/*.yml")
+          manual = [p for p in wf if "chỉnh tay điểm mix" in title(p)]
+          chain = sorted(p for p in wf if os.path.basename(p).startswith("automix-all-in-one"))
+          if not manual or not chain:
+              sys.exit("::error::Khong thay workflow automix-manual-mix / automix-all-in-one trong .github/workflows")
+          chain = next((p for p in chain if "(2)" in p), chain[0])
+          # Neu con nhieu ban trung ten thi thu ban moi nhat truoc (co dang Releases, tai libusb du phong, keo tren thanh tua).
+          cands = sorted(
+              manual,
+              key=lambda p: ("publish_release" in text(p), "git clone --depth 1" in text(p), "markerWindow(" in text(p), len(text(p))),
+              reverse=True,
+          )
+          print("manual-mix:", cands, "| chain:", chain)
+
+          def load_steps(p):
+              d = yaml.safe_load(open(p, encoding="utf8"))
+              return {st.get("name"): st for st in next(iter(d["jobs"].values()))["steps"]}
+
+          def run_step(st, env):
+              print("::group::" + st["name"], flush=True)
+              r = subprocess.run(["bash", "-eo", "pipefail", "-c", st["run"]], env=env)
+              print("::endgroup::", flush=True)
+              return r.returncode == 0
+
+          env = dict(os.environ, CHAIN_FILE=os.path.basename(chain))
+          if not run_step(load_steps(cands[0])["Rebuild the all-in-one features"], env):
+              sys.exit("::error::Khong dung lai duoc chuoi all-in-one")
+          git = ["git", "-c", "user.name=ci", "-c", "user.email=ci@example.com"]
+          subprocess.run(["git", "add", "-A"], check=True)
+          subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "base"], check=True)
+          for v in cands:
+              print("Thu:", v, flush=True)
+              st = load_steps(v)
+              write = st.get("Write the patch") or st.get("Write the patches")
+              if write and run_step(write, env) and run_step(st["Apply the patches"], env):
+                  print("OK:", v)
+                  break
+              subprocess.run(["git", "reset", "-q", "--hard", "HEAD"], check=True)
+          else:
+              sys.exit("::error::Khong ban patch automix-manual-mix nao ap duoc")
+          PY
+
+      # Doi ten + version ngay luc build, khong can sua file nao khac.
+      #
+      # So ban ke tiep N = so lon nhat trong MOI tag release dang vX.Y.Z.N cua repo + 1 (automix-manual-mix tinh
+      # y het the). Truoc day workflow nay dung github.run_number, la bo dem RIENG cua no: sau khi manual-mix dang
+      # v1.9.1.20 thi lan chay #5 o day lai dang v1.9.1.5, nho hon ban dang cai -> app khong bao cap nhat va
+      # Android tu choi cai de (versionCode thap hon).
+      - name: Patch (rename, version, updater)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sed -i 's/com\.dev\.bitchord/com.bit.dev/g; s/BitChord Dev/Bit Dev/g' \
+            app/build.gradle.kts app/src/dev/AndroidManifest.xml wearos/build.gradle.kts tv/build.gradle.kts
+          sed -i '/UPDATE_APK_PREFIX/s/BitChord-/Bit-/' app/build.gradle.kts
+          sed -i "s#repos/[A-Za-z0-9_.-]*/[A-Za-z0-9_.-]*/releases/latest#repos/${GITHUB_REPOSITORY}/releases/latest#" \
+            app/src/main/java/com/music/bitchord/data/AppUpdateChecker.kt
+          grep -q "repos/${GITHUB_REPOSITORY}/releases/latest" app/src/main/java/com/music/bitchord/data/AppUpdateChecker.kt
+
+          BASE="$(grep -oP 'bitchordVersionName"\] = "\K[0-9]+(\.[0-9]+)*' build.gradle.kts)"
+          CODE="$(grep -oP 'bitchordVersionCode"\] = \K[0-9]+' build.gradle.kts)"
+          # Loi goi API thi dung han (khong doan so), de khong dang nham mot ban thap hon ban dang cai.
+          TAGS="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --paginate --jq '.[].tag_name')"
+          MAX=0
+          while IFS= read -r T; do
+            if [[ "$T" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+\.([0-9]+)$ ]]; then
+              X=$(( 10#${BASH_REMATCH[1]} ))
+              if (( X > MAX )); then MAX=$X; fi
+            fi
+          done <<< "$TAGS"
+          N=$(( MAX + 1 ))
+          if (( N < GITHUB_RUN_NUMBER )); then N=$GITHUB_RUN_NUMBER; fi
+          VER="${BASE}.${N}"
+          sed -i "s#\(bitchordVersionName\"\] = \"\)[^\"]*#\1${VER}#; s#\(bitchordVersionCode\"\] = \)[0-9]*#\1$((CODE + N))#" build.gradle.kts
+          grep -q "bitchordVersionName\"\] = \"${VER}\"" build.gradle.kts
+          echo "VER=${VER}" >> "$GITHUB_ENV"
+          echo "Phien ban app: ${VER} (versionCode $((CODE + N)); so lon nhat truoc do: ${MAX})" >> "$GITHUB_STEP_SUMMARY"
+
+      # Neu repo co secret thi dung secret, khong thi dung key dev nhung san ben duoi.
+      - name: Setup Secrets (Keystore & local.properties)
+        env:
+          S_LASTFM_KEY: ${{ secrets.LASTFM_API_KEY }}
+          S_LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
+          S_LISTEN: ${{ secrets.LISTEN_TOGETHER_SERVER }}
+          S_KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          S_KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          S_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          S_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          {
+            echo "LASTFM_API_KEY=$S_LASTFM_KEY"
+            echo "LASTFM_SECRET=$S_LASTFM_SECRET"
+            echo "LISTEN_TOGETHER_SERVER=$S_LISTEN"
+          } > local.properties
+          KS_B64="$S_KS_B64"; KS_PASS="$S_KS_PASS"; KEY_ALIAS="$S_KEY_ALIAS"; KEY_PASS="$S_KEY_PASS"
+          if [ -z "$KS_B64" ]; then
+            KS_B64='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'
+            KS_PASS='M8rnSCC3C4TkChAh'
+            KEY_ALIAS='bitdev'
+            KEY_PASS='M8rnSCC3C4TkChAh'
+          fi
+          echo "$KS_B64" | base64 -d > bitchord-release.jks
+          {
+            echo "storeFile=bitchord-release.jks"
+            echo "storePassword=$KS_PASS"
+            echo "keyAlias=$KEY_ALIAS"
+            echo "keyPassword=$KEY_PASS"
+          } > keystore.properties
+
+      - run: chmod +x gradlew
+      - name: Pre-fetch libusb (GitHub release downloads keep returning 504)
+        run: |
+          # CMake tai libusb 1.0.27 tu trang release cua GitHub luc cau hinh, va trang do dang tra 504.
+          # Thu lan luot: GitHub, SourceForge, kho goi Debian (cung mot file, kiem tra bang ma bam SHA256 ma
+          # CMakeLists da ghim). Het cach thi git clone dung tag v1.0.27 va dong goi lai (khi do bo dong ghim ma bam).
+          D="$HOME/libusb-cache"
+          F="$D/libusb-1.0.27.tar.bz2"
+          SHA="ffaa41d741a8a3bee244ac8e54a72ea05bf2879663c098c82fc5757853441575"
+          GH="https://github.com/libusb/libusb/releases/download/v1.0.27/libusb-1.0.27.tar.bz2"
+          CM=app/src/main/cpp/CMakeLists.txt
+          mkdir -p "$D"
+          OK=0
+          for round in 1 2; do
+            for U in "$GH" \
+                     "https://downloads.sourceforge.net/project/libusb/libusb-1.0/libusb-1.0.27/libusb-1.0.27.tar.bz2" \
+                     "https://deb.debian.org/debian/pool/main/libu/libusb-1.0/libusb-1.0_1.0.27.orig.tar.bz2"; do
+              if curl -fsSL --retry 2 --retry-delay 3 --max-time 120 -o "$F" "$U" \
+                 && echo "$SHA  $F" | sha256sum -c - > /dev/null 2>&1; then
+                echo "Da tai libusb tu: $U"
+                OK=1
+                break 2
+              fi
+              echo "Khong tai duoc (hoac sai ma bam) tu: $U"
+              rm -f "$F"
+            done
+            sleep 15
+          done
+          if [ "$OK" = 1 ]; then
+            sed -i "s#$GH#file://$F#" "$CM"
+          else
+            echo "Ca ba nguon tai deu hong, thu git clone tag v1.0.27"
+            for i in 1 2 3; do
+              rm -rf "$D/libusb-1.0.27"
+              if git clone --depth 1 --branch v1.0.27 https://github.com/libusb/libusb.git "$D/libusb-1.0.27"; then
+                rm -rf "$D/libusb-1.0.27/.git"
+                tar -C "$D" -cjf "$D/libusb-git.tar.bz2" libusb-1.0.27
+                # Ban dong goi lai khong cung ma bam voi ban phat hanh, nen bo dong ghim ma bam.
+                sed -i "s#$GH#file://$D/libusb-git.tar.bz2#; s#URL_HASH SHA256=$SHA)#)#" "$CM"
+                echo "Da dung libusb tu git clone"
+                break
+              fi
+              sleep 20
+            done
+          fi
+          sed -n '/FetchContent_Declare(libusb/,/FetchContent_MakeAvailable(libusb)/p' "$CM"
+
+      - name: Build the dev release APK (thu lai khi GitHub tra loi loi tam thoi)
+        run: |
+          for attempt in 1 2 3; do
+            if ./gradlew assembleDevRelease; then
+              exit 0
+            fi
+            echo "Build attempt $attempt failed"
+            sleep 30
+          done
+          exit 1
+
+      # Chi de nhin: in ten goi, versionCode va dau van tay khoa ky cua APK vua build. Cai de duoc khi va chi khi
+      # ten goi + khoa ky giong ban dang cai va versionCode cao hon. "Khong cai duoc / xung dot goi" = dau van tay doi.
+      - name: Show package, version and signing key of the APK
+        continue-on-error: true
+        run: |
+          APK=$(ls app/build/outputs/apk/dev/release/*.apk | head -1)
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          {
+            echo "### APK vua build"
+            echo '```'
+            "$BT/aapt2" dump badging "$APK" | grep -E "^package:" | cut -c1-200
+            "$BT/apksigner" verify --print-certs "$APK" | grep -E "certificate SHA-256" | head -1
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK=$(ls app/build/outputs/apk/dev/release/*.apk | head -1)
+          cp "$APK" "Bit-v${VER}_arm64-v8a.apk"
+          gh release delete "v${VER}" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+          # --latest: app hoi "releases/latest", nen ban vua dang phai la ban moi nhat.
+          gh release create "v${VER}" "Bit-v${VER}_arm64-v8a.apk" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --latest --title "Bit Dev v${VER}" \
+            --notes "Build #${{ github.run_number }}"
