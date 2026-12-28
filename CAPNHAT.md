@@ -9,4 +9,3 @@ CÓ GÌ MỚI
 • Gỡ chủ đề Giáng Sinh
 
 Bật tắt từng mục trong Cài đặt. Cài đè lên bản cũ, giữ nguyên dữ liệu.
-• Bản test: có nút Xem thử đại tiệc ở mép trái

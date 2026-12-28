@@ -81,5 +81,5 @@ for f in (APP).rglob("*.kt"):
 if hits != 1:
     die("khong thay cho cham mu tren trang chu")
 if os.environ.get("GITHUB_REPOSITORY", "").endswith("/Test-Bit-dev"):
-    edit(APP / "lockscreen/NewYearShow.kt", r"TEST_BUTTON = false", "TEST_BUTTON = true", "nut xem thu")
+    edit(APP / "lockscreen/NewYearShow.kt", r"TEST_BUTTON = false", "TEST_BUTTON = false", "nut xem thu")
 print("newyear: ok")
