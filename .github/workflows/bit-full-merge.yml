@@ -5469,6 +5469,8 @@ jobs:
         run: python3 extras/xmas/apply.py
       - name: Nam Moi
         run: python3 extras/newyear/apply.py
+      - name: Eclipse toggle and avatar lift
+        run: python3 extras/fx/apply.py
 
       - name: Pick a build number newer than every existing release
         shell: bash
