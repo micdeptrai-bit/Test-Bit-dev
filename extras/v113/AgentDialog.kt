@@ -1,5 +1,6 @@
 package com.music.bitchord.agent
 
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -12,6 +13,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -48,15 +50,19 @@ fun AgentButton(height: Dp) {
     if (open) AgentDialog(onDismiss = { open = false })
 }
 
-/** Trợ lý Gemini: trò chuyện và điều khiển nhạc, dùng khóa Gemini đã nhập trong Cài đặt. */
+/** Trợ lý AI: trò chuyện và điều khiển nhạc, có API key riêng. */
 @Composable
 fun AgentDialog(onDismiss: () -> Unit) {
     val controller = rememberMediaController()
     val scope = rememberCoroutineScope()
     val lines = chat
-    var setup by remember { mutableStateOf(AppSettings.geminiApiKey.value.isBlank()) }
-    var keyInput by remember { mutableStateOf(AppSettings.geminiApiKey.value) }
-    var modelInput by remember { mutableStateOf(AppSettings.geminiModel.value) }
+    // Cấu hình riêng của trợ lý, không dùng chung với dịch lời.
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("agent_ai", Context.MODE_PRIVATE) }
+    var urlInput by remember { mutableStateOf(prefs.getString("url", "").orEmpty()) }
+    var keyInput by remember { mutableStateOf(prefs.getString("key", "").orEmpty()) }
+    var modelInput by remember { mutableStateOf(prefs.getString("model", "").orEmpty()) }
+    var setup by remember { mutableStateOf(keyInput.isBlank()) }
     var input by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val list = rememberLazyListState()
@@ -65,11 +71,13 @@ fun AgentDialog(onDismiss: () -> Unit) {
     fun send() {
         val text = input.trim()
         if (text.isEmpty() || busy) return
-        val key = AppSettings.geminiApiKey.value.trim()
+        val url = prefs.getString("url", "").orEmpty()
+        val key = prefs.getString("key", "").orEmpty()
+        val model = prefs.getString("model", "").orEmpty()
         lines += Line(true, text)
         input = ""
         if (key.isEmpty()) {
-            lines += Line(false, "Chưa có khóa Gemini. Bấm “API key” ở trên để nhập.", error = true)
+            lines += Line(false, "Chưa có API key cho trợ lý. Bấm “API key” ở trên để nhập.", error = true)
             return
         }
         busy = true
@@ -77,13 +85,13 @@ fun AgentDialog(onDismiss: () -> Unit) {
         // Bỏ dòng báo lỗi, và hội thoại gửi đi phải mở đầu bằng người dùng.
         val history = lines.filterNot { it.error }.takeLast(10).dropWhile { !it.mine }
         scope.launch {
-            val answer = runCatching { withContext(Dispatchers.IO) { ask(key, history, playing) } }
+            val answer = runCatching { withContext(Dispatchers.IO) { ask(url, key, model, history, playing) } }
             busy = false
             answer.onSuccess { json ->
                 val done = perform(json.optJSONArray("actions"), controller)
                 lines += Line(false, listOf(json.optString("reply"), done).filter { it.isNotBlank() }.joinToString("\n"))
             }.onFailure {
-                lines += Line(false, "Không gọi được Gemini: ${it.message}", error = true)
+                lines += Line(false, "Không gọi được AI: ${it.message}", error = true)
             }
         }
     }
@@ -98,10 +106,17 @@ fun AgentDialog(onDismiss: () -> Unit) {
                 }
                 if (setup) {
                     OutlinedTextField(
+                        value = urlInput,
+                        onValueChange = { urlInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Địa chỉ API (để trống = Gemini)") },
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
                         value = keyInput,
                         onValueChange = { keyInput = it },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("Gemini API key (aistudio.google.com/apikey)") },
+                        label = { Text("API key của trợ lý") },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                     )
@@ -109,12 +124,13 @@ fun AgentDialog(onDismiss: () -> Unit) {
                         value = modelInput,
                         onValueChange = { modelInput = it },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("Model (để trống = gemini-flash-latest)") },
+                        label = { Text("Mã model (Gemini có thể để trống)") },
                         singleLine = true,
                     )
                     TextButton(
                         onClick = {
-                            AppSettings.setGeminiTranslation(keyInput.trim(), modelInput.trim())
+                            prefs.edit().putString("url", urlInput.trim()).putString("key", keyInput.trim())
+                                .putString("model", modelInput.trim()).apply()
                             setup = false
                         },
                         enabled = keyInput.isNotBlank(),
@@ -166,8 +182,16 @@ Chỉ trả về JSON: {"reply": "...", "actions": [...]}. Các action hợp l�
 {"type":"set","name":"automix|pc_automix|motion|aurora","on":true}.
 Muốn làm playlist thì dùng một play rồi nhiều queue. Không tự bịa action khác; việc không làm được thì nói thẳng."""
 
-private fun ask(key: String, history: List<Line>, playing: String): JSONObject {
-    val model = AppSettings.geminiModel.value.trim().ifEmpty { "gemini-flash-latest" }.removePrefix("models/")
+private fun ask(url: String, key: String, savedModel: String, history: List<Line>, playing: String): JSONObject {
+    val system = "$RULES\nĐang phát: $playing"
+    val text = if (url.isBlank()) askGemini(key, savedModel, system, history) else askOpenAi(url, key, savedModel, system, history)
+    val clean = text.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+    return runCatching { JSONObject(clean) }.getOrElse { JSONObject().put("reply", clean) }
+}
+
+private fun askGemini(key: String, savedModel: String, system: String, history: List<Line>): String {
+    // Người dùng hay gõ tên hiển thị ("Gemini 3.5 Flash"): đổi sang dạng mã model.
+    val model = savedModel.removePrefix("models/").lowercase().replace(' ', '-').ifEmpty { "gemini-flash-latest" }
     val contents = JSONArray()
     history.forEach {
         contents.put(
@@ -175,37 +199,60 @@ private fun ask(key: String, history: List<Line>, playing: String): JSONObject {
                 .put("parts", JSONArray().put(JSONObject().put("text", it.text))),
         )
     }
-    val system = "$RULES\nĐang phát: $playing"
-    var (code, raw) = post(model, key, JSONObject()
+    val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
+    val body = JSONObject()
         .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
         .put("contents", contents)
-        .put("generationConfig", JSONObject().put("responseMimeType", "application/json")))
-    // Một số model không nhận systemInstruction hoặc chế độ JSON: gửi lại dạng tối giản.
-    if (code == 400 && !raw.contains("API_KEY_INVALID") && !raw.contains("API key", ignoreCase = true)) {
-        val first = contents.getJSONObject(0).getJSONArray("parts").getJSONObject(0)
-        first.put("text", system + "\n\n" + first.getString("text"))
-        post(model, key, JSONObject().put("contents", contents)).let { code = it.first; raw = it.second }
-    }
-    if (code !in 200..299) {
-        val detail = runCatching { JSONObject(raw).getJSONObject("error").getString("message") }.getOrDefault("")
-        error(if (code == 429) "hết lượt, thử lại sau" else "lỗi HTTP $code (model $model) ${detail.replace(key, "***").take(200)}")
-    }
+        .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+    val raw = send(endpoint, "x-goog-api-key", key, key, model, body)
     val parts = JSONObject(raw).getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts")
-    val text = (0 until parts.length()).map { parts.getJSONObject(it) }
+    return (0 until parts.length()).map { parts.getJSONObject(it) }
         .filterNot { it.optBoolean("thought") }.joinToString("") { it.optString("text") }
-        .trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-    return runCatching { JSONObject(text) }.getOrElse { JSONObject().put("reply", text) }
 }
 
-private fun post(model: String, key: String, body: JSONObject): Pair<Int, String> {
-    val connection = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent").openConnection() as HttpURLConnection
+/** API kiểu OpenAI (/chat/completions): OpenAI, OpenRouter, Groq, ... */
+private fun askOpenAi(url: String, key: String, model: String, system: String, history: List<Line>): String {
+    require(url.startsWith("https://")) { "địa chỉ API phải bắt đầu bằng https://" }
+    require(model.isNotEmpty()) { "cần nhập mã model" }
+    val base = url.trimEnd('/')
+    val endpoint = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
+    val messages = JSONArray().put(JSONObject().put("role", "system").put("content", system))
+    history.forEach {
+        messages.put(JSONObject().put("role", if (it.mine) "user" else "assistant").put("content", it.text))
+    }
+    val raw = send(endpoint, "Authorization", "Bearer $key", key, model, JSONObject().put("model", model).put("messages", messages))
+    return JSONObject(raw).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+}
+
+/** Gửi yêu cầu; máy chủ quá tải (503) thì tự thử lại hai lần. */
+private fun send(endpoint: String, header: String, value: String, key: String, model: String, body: JSONObject): String {
+    var result = post(endpoint, header, value, body)
+    for (wait in longArrayOf(2_000, 5_000)) {
+        if (result.first != 503) break
+        Thread.sleep(wait)
+        result = post(endpoint, header, value, body)
+    }
+    val (code, raw) = result
+    if (code in 200..299) return raw
+    val detail = runCatching { JSONObject(raw).getJSONObject("error").getString("message") }.getOrDefault("")
+    error(
+        when (code) {
+            429 -> "hết lượt, thử lại sau"
+            503 -> "model $model đang quá tải, thử lại sau hoặc đổi model"
+            else -> "lỗi HTTP $code (model $model) ${detail.replace(key, "***").take(200)}"
+        },
+    )
+}
+
+private fun post(endpoint: String, header: String, value: String, body: JSONObject): Pair<Int, String> {
+    val connection = URL(endpoint).openConnection() as HttpURLConnection
     try {
         connection.requestMethod = "POST"
         connection.connectTimeout = 15_000
         connection.readTimeout = 60_000
         connection.doOutput = true
         connection.setRequestProperty("Content-Type", "application/json")
-        connection.setRequestProperty("x-goog-api-key", key)
+        connection.setRequestProperty(header, value)
         connection.outputStream.use { it.write(body.toString().toByteArray()) }
         val code = connection.responseCode
         val stream = if (code in 200..299) connection.inputStream else connection.errorStream

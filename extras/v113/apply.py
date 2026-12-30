@@ -106,7 +106,7 @@ edit(sheet, "            val pcTitle = stringResource(R.string.pc_automix)\n", '
                 SettingsRow(
                     icon = SfIcons.AutoAwesome,
                     title = "Trợ lý AI",
-                    subtitle = "Trò chuyện và điều khiển nhạc bằng Gemini",
+                    subtitle = "Trò chuyện và điều khiển nhạc bằng AI",
                     trailing = {},
                     onClick = { agentOpen = true },
                 )
