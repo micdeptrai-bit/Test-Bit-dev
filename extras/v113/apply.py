@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Hiệu ứng Motion toàn app (trừ trình phát) và trợ lý Gemini. Chạy sau cùng."""
-import pathlib, shutil, sys
+import pathlib, re, shutil, sys
 
 HERE = pathlib.Path(__file__).parent
 APP = pathlib.Path("app/src/main/java/com/music/bitchord")
@@ -46,6 +46,7 @@ edit(main, "                CompositionLocalProvider(\n                    Local
                 val pressIndication = androidx.compose.foundation.LocalIndication.current
                 CompositionLocalProvider(
                     com.music.bitchord.ui.motion.LocalMotion provides motion,
+                    com.music.bitchord.ui.motion.LocalAgentButton provides { height -> com.music.bitchord.agent.AgentButton(height) },
                     LocalPlainIndication provides pressIndication,
                     androidx.compose.foundation.LocalIndication provides
                         if (motion) com.music.bitchord.ui.motion.SpringIndication else pressIndication,
@@ -131,4 +132,16 @@ edit(sheet, "            val pcTitle = stringResource(R.string.pc_automix)\n", '
             }
             val pcTitle = stringResource(R.string.pc_automix)
 ''')
+# Trang chủ: thay nút Replay cạnh logo bằng nút trợ lý AI (Replay vẫn còn trong Thư viện)
+s = home.read_text(encoding="utf8")
+s, n = re.subn(
+    r"if \(replayYear != null\) \{\s*Spacer\(Modifier\.width\([^\n]*\)\)\s*ReplayYearButton\(replayYear,[^\n]*\)\s*\}",
+    """com.music.bitchord.ui.motion.LocalAgentButton.current?.let { agent ->
+                Spacer(Modifier.width(14.dp))
+                agent(logoHeight * 0.68f)
+            }""",
+    s)
+if n != 1:
+    sys.exit(f"::error::v113: không thấy nút Replay cạnh logo ({n})")
+home.write_text(s, encoding="utf8")
 print("v113: ok")

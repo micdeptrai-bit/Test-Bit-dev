@@ -17,6 +17,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.unit.Dp
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -167,3 +169,6 @@ fun Modifier.motionAurora(enabled: Boolean): Modifier = composed {
         }
     }
 }
+
+/** Nút trợ lý AI do module app cung cấp, để trang chủ (sharedUi) đặt cạnh logo. */
+val LocalAgentButton = staticCompositionLocalOf<(@Composable (Dp) -> Unit)?> { null }

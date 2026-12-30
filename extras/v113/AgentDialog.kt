@@ -16,6 +16,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.unit.Dp
+import com.music.bitchord.ui.icons.SfIcons
 import androidx.media3.common.MediaItem
 import androidx.media3.session.MediaController
 import com.music.bitchord.data.settings.AppSettings
@@ -29,14 +32,27 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
-private data class Line(val mine: Boolean, val text: String)
+private data class Line(val mine: Boolean, val text: String, val error: Boolean = false)
+
+/** Giữ hội thoại khi đóng màn hình, mất khi tắt app. */
+private val chat = mutableStateListOf<Line>()
+
+/** Nút AI cạnh logo ở trang chủ, bấm vào mở màn hội thoại riêng. */
+@Composable
+fun AgentButton(height: Dp) {
+    var open by remember { mutableStateOf(false) }
+    IconButton(onClick = { open = true }, modifier = Modifier.size(height.coerceAtLeast(40.dp))) {
+        Icon(SfIcons.AutoAwesome, contentDescription = "Trợ lý AI", tint = MaterialTheme.colorScheme.onBackground)
+    }
+    if (open) AgentDialog(onDismiss = { open = false })
+}
 
 /** Trợ lý Gemini: trò chuyện và điều khiển nhạc, dùng khóa Gemini đã nhập trong Cài đặt. */
 @Composable
 fun AgentDialog(onDismiss: () -> Unit) {
     val controller = rememberMediaController()
     val scope = rememberCoroutineScope()
-    val lines = remember { mutableStateListOf<Line>() }
+    val lines = chat
     var input by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val list = rememberLazyListState()
@@ -49,12 +65,13 @@ fun AgentDialog(onDismiss: () -> Unit) {
         lines += Line(true, text)
         input = ""
         if (key.isEmpty()) {
-            lines += Line(false, "Chưa có khóa Gemini. Nhập ở Cài đặt, mục dịch lời bằng Gemini.")
+            lines += Line(false, "Chưa có khóa Gemini. Nhập ở Cài đặt, mục dịch lời bằng Gemini.", error = true)
             return
         }
         busy = true
         val playing = controller?.currentMediaItem?.mediaMetadata?.let { "${it.title ?: ""} - ${it.artist ?: ""}" }.orEmpty()
-        val history = lines.takeLast(10).toList()
+        // Bỏ dòng báo lỗi, và hội thoại gửi đi phải mở đầu bằng người dùng.
+        val history = lines.filterNot { it.error }.takeLast(10).dropWhile { !it.mine }
         scope.launch {
             val answer = runCatching { withContext(Dispatchers.IO) { ask(key, history, playing) } }
             busy = false
@@ -62,18 +79,21 @@ fun AgentDialog(onDismiss: () -> Unit) {
                 val done = perform(json.optJSONArray("actions"), controller)
                 lines += Line(false, listOf(json.optString("reply"), done).filter { it.isNotBlank() }.joinToString("\n"))
             }.onFailure {
-                lines += Line(false, "Không gọi được Gemini: ${it.message}")
+                lines += Line(false, "Không gọi được Gemini: ${it.message}", error = true)
             }
         }
     }
 
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(shape = RoundedCornerShape(28.dp), color = MaterialTheme.colorScheme.surface) {
-            Column(Modifier.fillMaxWidth().heightIn(max = 560.dp).padding(16.dp).imePadding()) {
-                Text("Trợ lý AI", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+            Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Trợ lý AI", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
+                    TextButton(onClick = onDismiss) { Text("Đóng") }
+                }
                 LazyColumn(
                     state = list,
-                    modifier = Modifier.weight(1f, fill = false).fillMaxWidth().padding(vertical = 12.dp),
+                    modifier = Modifier.weight(1f).fillMaxWidth().padding(vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (lines.isEmpty()) item {
@@ -126,10 +146,29 @@ private fun ask(key: String, history: List<Line>, playing: String): JSONObject {
                 .put("parts", JSONArray().put(JSONObject().put("text", it.text))),
         )
     }
-    val body = JSONObject()
-        .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", "$RULES\nĐang phát: $playing"))))
+    val system = "$RULES\nĐang phát: $playing"
+    var (code, raw) = post(model, key, JSONObject()
+        .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
         .put("contents", contents)
-        .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+        .put("generationConfig", JSONObject().put("responseMimeType", "application/json")))
+    // Một số model không nhận systemInstruction hoặc chế độ JSON: gửi lại dạng tối giản.
+    if (code == 400 && !raw.contains("API_KEY_INVALID") && !raw.contains("API key", ignoreCase = true)) {
+        val first = contents.getJSONObject(0).getJSONArray("parts").getJSONObject(0)
+        first.put("text", system + "\n\n" + first.getString("text"))
+        post(model, key, JSONObject().put("contents", contents)).let { code = it.first; raw = it.second }
+    }
+    if (code !in 200..299) {
+        val detail = runCatching { JSONObject(raw).getJSONObject("error").getString("message") }.getOrDefault("")
+        error(if (code == 429) "hết lượt, thử lại sau" else "lỗi HTTP $code (model $model) ${detail.replace(key, "***").take(200)}")
+    }
+    val parts = JSONObject(raw).getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts")
+    val text = (0 until parts.length()).map { parts.getJSONObject(it) }
+        .filterNot { it.optBoolean("thought") }.joinToString("") { it.optString("text") }
+        .trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+    return runCatching { JSONObject(text) }.getOrElse { JSONObject().put("reply", text) }
+}
+
+private fun post(model: String, key: String, body: JSONObject): Pair<Int, String> {
     val connection = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent").openConnection() as HttpURLConnection
     try {
         connection.requestMethod = "POST"
@@ -140,11 +179,8 @@ private fun ask(key: String, history: List<Line>, playing: String): JSONObject {
         connection.setRequestProperty("x-goog-api-key", key)
         connection.outputStream.use { it.write(body.toString().toByteArray()) }
         val code = connection.responseCode
-        if (code !in 200..299) error(if (code == 429) "hết lượt, thử lại sau" else "lỗi HTTP $code")
-        val text = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
-            .getJSONArray("candidates").getJSONObject(0).getJSONObject("content")
-            .getJSONArray("parts").getJSONObject(0).getString("text")
-        return runCatching { JSONObject(text) }.getOrElse { JSONObject().put("reply", text) }
+        val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+        return code to stream?.bufferedReader()?.use { it.readText() }.orEmpty()
     } finally {
         connection.disconnect()
     }
