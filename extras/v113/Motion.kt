@@ -51,22 +51,22 @@ object SpringIndication : IndicationNodeFactory {
     override fun equals(other: Any?): Boolean = other === this
 
     private class Node(private val source: InteractionSource) : Modifier.Node(), DrawModifierNode {
-        private val size = Animatable(1f)
+        private val zoom = Animatable(1f)
 
         override fun onAttach() {
             coroutineScope.launch {
                 source.interactions.collect { event ->
                     when (event) {
-                        is PressInteraction.Press -> launch { size.animateTo(0.96f, spring(stiffness = Spring.StiffnessMedium)) }
+                        is PressInteraction.Press -> launch { zoom.animateTo(0.96f, spring(stiffness = Spring.StiffnessMedium)) }
                         is PressInteraction.Release, is PressInteraction.Cancel ->
-                            launch { size.animateTo(1f, spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow)) }
+                            launch { zoom.animateTo(1f, spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow)) }
                     }
                 }
             }
         }
 
         override fun ContentDrawScope.draw() {
-            val value = size.value
+            val value = zoom.value
             scale(value, value) { this@draw.drawContent() }
         }
     }
