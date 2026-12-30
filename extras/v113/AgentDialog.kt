@@ -14,6 +14,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -53,6 +54,9 @@ fun AgentDialog(onDismiss: () -> Unit) {
     val controller = rememberMediaController()
     val scope = rememberCoroutineScope()
     val lines = chat
+    var setup by remember { mutableStateOf(AppSettings.geminiApiKey.value.isBlank()) }
+    var keyInput by remember { mutableStateOf(AppSettings.geminiApiKey.value) }
+    var modelInput by remember { mutableStateOf(AppSettings.geminiModel.value) }
     var input by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val list = rememberLazyListState()
@@ -65,7 +69,7 @@ fun AgentDialog(onDismiss: () -> Unit) {
         lines += Line(true, text)
         input = ""
         if (key.isEmpty()) {
-            lines += Line(false, "Chưa có khóa Gemini. Nhập ở Cài đặt, mục dịch lời bằng Gemini.", error = true)
+            lines += Line(false, "Chưa có khóa Gemini. Bấm “API key” ở trên để nhập.", error = true)
             return
         }
         busy = true
@@ -89,7 +93,32 @@ fun AgentDialog(onDismiss: () -> Unit) {
             Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Trợ lý AI", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
+                    TextButton(onClick = { setup = !setup }) { Text("API key") }
                     TextButton(onClick = onDismiss) { Text("Đóng") }
+                }
+                if (setup) {
+                    OutlinedTextField(
+                        value = keyInput,
+                        onValueChange = { keyInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Gemini API key (aistudio.google.com/apikey)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = modelInput,
+                        onValueChange = { modelInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Model (để trống = gemini-flash-latest)") },
+                        singleLine = true,
+                    )
+                    TextButton(
+                        onClick = {
+                            AppSettings.setGeminiTranslation(keyInput.trim(), modelInput.trim())
+                            setup = false
+                        },
+                        enabled = keyInput.isNotBlank(),
+                    ) { Text("Lưu") }
                 }
                 LazyColumn(
                     state = list,
