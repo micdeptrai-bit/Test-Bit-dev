@@ -27,18 +27,26 @@ import androidx.media3.session.MediaController
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.SleepTimer
 import com.music.bitchord.playback.rememberMediaController
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 
 private data class Line(val mine: Boolean, val text: String, val error: Boolean = false)
 
 /** Giữ hội thoại khi đóng màn hình, mất khi tắt app. */
 private val chat = mutableStateListOf<Line>()
+
+/** Sống cùng app: đóng màn trợ lý giữa chừng thì yêu cầu vẫn chạy tiếp. */
+private val agentScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+private var agentBusy by mutableStateOf(false)
+private var latestController: MediaController? = null
 
 /** Nút AI cạnh logo ở trang chủ, bấm vào mở màn hội thoại riêng. */
 @Composable
@@ -54,8 +62,9 @@ fun AgentButton(height: Dp) {
 @Composable
 fun AgentDialog(onDismiss: () -> Unit) {
     val controller = rememberMediaController()
-    val scope = rememberCoroutineScope()
     val lines = chat
+    SideEffect { latestController = controller }
+    DisposableEffect(Unit) { onDispose { latestController = null } }
     // Cấu hình riêng của trợ lý, không dùng chung với dịch lời.
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("agent_ai", Context.MODE_PRIVATE) }
@@ -64,13 +73,12 @@ fun AgentDialog(onDismiss: () -> Unit) {
     var modelInput by remember { mutableStateOf(prefs.getString("model", "").orEmpty()) }
     var setup by remember { mutableStateOf(keyInput.isBlank()) }
     var input by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
     val list = rememberLazyListState()
     LaunchedEffect(lines.size) { if (lines.isNotEmpty()) list.animateScrollToItem(lines.lastIndex) }
 
     fun send() {
         val text = input.trim()
-        if (text.isEmpty() || busy) return
+        if (text.isEmpty() || agentBusy) return
         val url = prefs.getString("url", "").orEmpty()
         val key = prefs.getString("key", "").orEmpty()
         val model = prefs.getString("model", "").orEmpty()
@@ -80,15 +88,15 @@ fun AgentDialog(onDismiss: () -> Unit) {
             lines += Line(false, "Chưa có API key cho trợ lý. Bấm “API key” ở trên để nhập.", error = true)
             return
         }
-        busy = true
+        agentBusy = true
         val playing = controller?.currentMediaItem?.mediaMetadata?.let { "${it.title ?: ""} - ${it.artist ?: ""}" }.orEmpty()
         // Bỏ dòng báo lỗi, và hội thoại gửi đi phải mở đầu bằng người dùng.
         val history = lines.filterNot { it.error }.takeLast(10).dropWhile { !it.mine }
-        scope.launch {
+        agentScope.launch {
             val answer = runCatching { withContext(Dispatchers.IO) { ask(url, key, model, history, playing) } }
-            busy = false
+            agentBusy = false
             answer.onSuccess { json ->
-                val done = perform(json.optJSONArray("actions"), controller)
+                val done = perform(json.optJSONArray("actions"), latestController)
                 lines += Line(false, listOf(json.optString("reply"), done).filter { it.isNotBlank() }.joinToString("\n"))
             }.onFailure {
                 lines += Line(false, "Không gọi được AI: ${it.message}", error = true)
@@ -155,7 +163,7 @@ fun AgentDialog(onDismiss: () -> Unit) {
                             )
                         }
                     }
-                    if (busy) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                    if (agentBusy) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -167,7 +175,7 @@ fun AgentDialog(onDismiss: () -> Unit) {
                         keyboardActions = KeyboardActions(onSend = { send() }),
                         maxLines = 3,
                     )
-                    TextButton(onClick = { send() }, enabled = !busy) { Text("Gửi") }
+                    TextButton(onClick = { send() }, enabled = !agentBusy) { Text("Gửi") }
                 }
             }
         }
@@ -189,6 +197,8 @@ private fun ask(url: String, key: String, savedModel: String, history: List<Line
     return runCatching { JSONObject(clean) }.getOrElse { JSONObject().put("reply", clean) }
 }
 
+private const val FALLBACK = "gemini-flash-lite-latest"
+
 private fun askGemini(key: String, savedModel: String, system: String, history: List<Line>): String {
     // Người dùng hay gõ tên hiển thị ("Gemini 3.5 Flash"): đổi sang dạng mã model.
     val model = savedModel.removePrefix("models/").lowercase().replace(' ', '-').ifEmpty { "gemini-flash-latest" }
@@ -204,7 +214,14 @@ private fun askGemini(key: String, savedModel: String, system: String, history: 
         .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
         .put("contents", contents)
         .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
-    val raw = send(endpoint, "x-goog-api-key", key, key, model, body)
+    // Model chính chậm hoặc quá tải thì chuyển sang bản nhẹ.
+    val raw = try {
+        send(endpoint, "x-goog-api-key", key, key, model, body)
+    } catch (e: Exception) {
+        val busyModel = e is SocketTimeoutException || e.message?.contains("quá tải") == true
+        if (!busyModel || model == FALLBACK) throw e
+        send(endpoint.replace("/$model:", "/$FALLBACK:"), "x-goog-api-key", key, key, FALLBACK, body)
+    }
     val parts = JSONObject(raw).getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts")
     return (0 until parts.length()).map { parts.getJSONObject(it) }
         .filterNot { it.optBoolean("thought") }.joinToString("") { it.optString("text") }
@@ -249,7 +266,7 @@ private fun post(endpoint: String, header: String, value: String, body: JSONObje
     try {
         connection.requestMethod = "POST"
         connection.connectTimeout = 15_000
-        connection.readTimeout = 60_000
+        connection.readTimeout = 30_000
         connection.doOutput = true
         connection.setRequestProperty("Content-Type", "application/json")
         connection.setRequestProperty(header, value)
