@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Hiệu ứng Motion toàn app (trừ trình phát) và trợ lý Gemini. Chạy sau cùng."""
-import pathlib, re, shutil, sys
+import pathlib, shutil, sys
 
 HERE = pathlib.Path(__file__).parent
 APP = pathlib.Path("app/src/main/java/com/music/bitchord")
@@ -134,14 +134,22 @@ edit(sheet, "            val pcTitle = stringResource(R.string.pc_automix)\n", '
 ''')
 # Trang chủ: thay nút Replay cạnh logo bằng nút trợ lý AI (Replay vẫn còn trong Thư viện)
 s = home.read_text(encoding="utf8")
-s, n = re.subn(
-    r"if \(replayYear != null\) \{\s*Spacer\(Modifier\.width\([^\n]*\)\)\s*ReplayYearButton\(replayYear,[^\n]*\)\s*\}",
-    """com.music.bitchord.ui.motion.LocalAgentButton.current?.let { agent ->
+# Thay cả khối if, gồm cả nút chọn giọng mà bước Replay năm chèn thêm vào trong.
+mark = "if (replayYear != null) {"
+if s.count(mark) != 1:
+    sys.exit(f"::error::v113: không thấy khối nút Replay cạnh logo ({s.count(mark)})")
+a = s.index(mark)
+depth, b = 0, a + len(mark) - 1
+while True:
+    depth += {"{": 1, "}": -1}.get(s[b], 0)
+    b += 1
+    if depth == 0:
+        break
+if "ReplayYearButton(" not in s[a:b]:
+    sys.exit("::error::v113: khối tìm được không phải nút Replay")
+s = s[:a] + """com.music.bitchord.ui.motion.LocalAgentButton.current?.let { agent ->
                 Spacer(Modifier.width(14.dp))
                 agent(logoHeight * 0.68f)
-            }""",
-    s)
-if n != 1:
-    sys.exit(f"::error::v113: không thấy nút Replay cạnh logo ({n})")
+            }""" + s[b:]
 home.write_text(s, encoding="utf8")
 print("v113: ok")
