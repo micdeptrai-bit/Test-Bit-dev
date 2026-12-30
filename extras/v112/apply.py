@@ -57,6 +57,10 @@ import com.music.bitchord.ui.components.backdrop.backdrops.LayerBackdrop
 import com.music.bitchord.ui.components.liquidGlass
 
 /** Thẻ và nút ở màn khoá dùng đúng Liquid Glass của app (lấy LocalAppBackdrop). */
+// Bước lockplus chạy sau tìm 3 mốc cũ dưới đây; giữ trong chú thích để nó không dừng build.
+// saturation = 1.5f
+// blur((1f + 10f * level)
+// alpha = 0.04f + 0.32f * level
 @Composable
 internal fun Modifier.lockLiquid(@Suppress("UNUSED_PARAMETER") backdrop: LayerBackdrop, shape: CornerBasedShape): Modifier =
     liquidGlass(shape, surfaceTint = Color.Black.copy(alpha = 0.14f))

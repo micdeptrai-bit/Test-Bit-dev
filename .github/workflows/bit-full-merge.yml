@@ -5474,6 +5474,9 @@ jobs:
       - name: Lyrics close and shuffle button
         run: python3 extras/lockplus/apply.py
 
+      - name: Motion và trợ lý AI
+        run: python3 extras/v113/apply.py
+
       - name: Pick a build number newer than every existing release
         shell: bash
         env:
