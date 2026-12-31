@@ -1,5 +1,8 @@
 package com.music.bitchord.ui.motion
 
+import androidx.compose.runtime.State
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -149,21 +152,28 @@ fun Modifier.motionShine(): Modifier = composed {
         }
 }
 
+/** Một bảng màu và một nhịp cực quang cho toàn app. */
+val AuroraColors = listOf(Color(0xFF2EE6A8), Color(0xFF00B8D4), Color(0xFF5B8CFF), Color(0xFFB45BFF), Color(0xFF2EE6A8))
+
+/** 0..1, tính theo giờ khung hình nên mọi nơi luôn cùng pha. */
+@Composable
+fun rememberAuroraPhase(): State<Float> = produceState(0f) {
+    while (true) withFrameMillis { value = (it % 14_000L) / 14_000f }
+}
+
 /** Nền cực quang: ba quầng màu trôi chậm, phủ rất nhẹ lên trang. */
 fun Modifier.motionAurora(enabled: Boolean): Modifier = composed {
     if (!enabled) return@composed Modifier
-    val clock = rememberInfiniteTransition(label = "aurora")
-    val drift = clock.animateFloat(
-        0f, 1f, infiniteRepeatable(tween(14_000, easing = LinearEasing), RepeatMode.Reverse), label = "drift",
-    )
+    val phase = rememberAuroraPhase()
     Modifier.drawWithContent {
         drawContent()
-        val t = drift.value
+        // đi rồi về, không giật ở cuối chu kỳ
+        val t = 1f - kotlin.math.abs(phase.value * 2f - 1f)
         val radius = size.width * 0.9f
         listOf(
-            Color(0xFF5B8CFF) to Offset(size.width * t, size.height * 0.10f),
-            Color(0xFFB45BFF) to Offset(size.width * (1f - t), size.height * 0.30f),
-            Color(0xFF2EE6A8) to Offset(size.width * 0.5f, size.height * (0.55f + 0.2f * t)),
+            AuroraColors[2] to Offset(size.width * t, size.height * 0.10f),
+            AuroraColors[3] to Offset(size.width * (1f - t), size.height * 0.30f),
+            AuroraColors[0] to Offset(size.width * 0.5f, size.height * (0.55f + 0.2f * t)),
         ).forEach { (color, center) ->
             drawCircle(Brush.radialGradient(listOf(color.copy(alpha = 0.10f), Color.Transparent), center, radius), radius, center)
         }

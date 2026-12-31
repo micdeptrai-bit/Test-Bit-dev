@@ -1,6 +1,39 @@
 package com.music.bitchord.agent
 
+import com.music.bitchord.ui.motion.AuroraColors
+import com.music.bitchord.ui.motion.rememberAuroraPhase
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.animation.*
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.style.TextOverflow
+import coil3.compose.AsyncImage
+import com.music.bitchord.data.YtMusicRepository
+import com.music.bitchord.data.model.BrowseItem
+import com.music.bitchord.data.model.SearchFilter
+import com.music.bitchord.data.model.SearchResult
+import com.music.bitchord.playback.MusicLink
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -21,7 +54,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.Dp
-import com.music.bitchord.ui.icons.SfIcons
 import androidx.media3.common.MediaItem
 import androidx.media3.session.MediaController
 import com.music.bitchord.data.settings.AppSettings
@@ -38,7 +70,7 @@ import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 
-private data class Line(val mine: Boolean, val text: String, val error: Boolean = false)
+private data class Line(val mine: Boolean, val text: String, val error: Boolean = false, val albums: List<BrowseItem> = emptyList())
 
 /** Giữ hội thoại khi đóng màn hình, mất khi tắt app. */
 private val chat = mutableStateListOf<Line>()
@@ -48,17 +80,61 @@ private val agentScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 private var agentBusy by mutableStateOf(false)
 private var latestController: MediaController? = null
 
-/** Nút AI cạnh logo ở trang chủ, bấm vào mở màn hội thoại riêng. */
+/** Nút mở trợ lý: quả cầu cực quang xoay. */
 @Composable
 fun AgentButton(height: Dp) {
     var open by remember { mutableStateOf(false) }
-    IconButton(onClick = { open = true }, modifier = Modifier.size(height.coerceAtLeast(40.dp))) {
-        Icon(SfIcons.AutoAwesome, contentDescription = "Trợ lý AI", tint = MaterialTheme.colorScheme.onBackground)
+    Box(
+        Modifier.size(height).clip(CircleShape).clickable { open = true },
+        contentAlignment = Alignment.Center,
+    ) {
+        AuroraOrb(height * 0.62f, fast = false)
     }
     if (open) AgentDialog(onDismiss = { open = false })
 }
 
-/** Trợ lý AI: trò chuyện và điều khiển nhạc, có API key riêng. */
+private val Aurora = AuroraColors
+
+/** Góc xoay lấy từ nhịp cực quang chung; turns là số vòng nguyên mỗi chu kỳ. */
+@Composable
+private fun auroraAngle(turns: Int): State<Float> {
+    val phase = rememberAuroraPhase()
+    val count by rememberUpdatedState(turns)
+    return remember(phase) { derivedStateOf { phase.value * 360f * count % 360f } }
+}
+
+@Composable
+private fun AuroraOrb(size: Dp, fast: Boolean) {
+    val angle by auroraAngle(if (fast) 12 else 3)
+    Canvas(Modifier.size(size)) {
+        rotate(angle) {
+            drawCircle(Brush.sweepGradient(Aurora))
+            drawCircle(Brush.radialGradient(listOf(Color.White.copy(alpha = 0.85f), Color.Transparent), radius = this.size.minDimension * 0.42f))
+        }
+    }
+}
+
+@Composable
+private fun TypingDots() {
+    val wave = rememberInfiniteTransition(label = "dots")
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(10.dp)) {
+        repeat(3) { i ->
+            val up by wave.animateFloat(
+                0f, 1f,
+                infiniteRepeatable(tween(420), RepeatMode.Reverse, initialStartOffset = StartOffset(i * 140)),
+                label = "dot",
+            )
+            Box(Modifier.offset(y = (-6 * up).dp).size(8.dp).clip(CircleShape).background(Aurora[i + 1]))
+        }
+    }
+}
+
+private fun openAlbum(item: BrowseItem) {
+    // Đi qua đúng đường mở liên kết sẵn có của app.
+    MusicLink.consume(Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/browse/${item.browseId}")))
+}
+
+/** Trợ lý AI dạng pop-up cỡ vừa. */
 @Composable
 fun AgentDialog(onDismiss: () -> Unit) {
     val controller = rememberMediaController()
@@ -96,23 +172,52 @@ fun AgentDialog(onDismiss: () -> Unit) {
             val answer = runCatching { withContext(Dispatchers.IO) { ask(url, key, model, history, playing) } }
             agentBusy = false
             answer.onSuccess { json ->
-                val done = perform(json.optJSONArray("actions"), latestController)
-                lines += Line(false, listOf(json.optString("reply"), done).filter { it.isNotBlank() }.joinToString("\n"))
+                val actions = json.optJSONArray("actions")
+                val albums = findAlbums(actions)
+                val done = perform(actions, latestController)
+                lines += Line(false, listOf(json.optString("reply"), done).filter { it.isNotBlank() }.joinToString("\n"), albums = albums)
+                // "Mở album X": mở luôn kết quả đầu tiên.
+                val wantsOpen = (0 until (actions?.length() ?: 0)).any { actions?.optJSONObject(it)?.optString("type") == "open_album" }
+                if (wantsOpen && latestController != null) albums.firstOrNull()?.let { openAlbum(it); onDismiss() }
             }.onFailure {
                 lines += Line(false, "Không gọi được AI: ${it.message}", error = true)
             }
         }
     }
 
+    val shown = remember { MutableTransitionState(false).apply { targetState = true } }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-            Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Trợ lý AI", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
-                    TextButton(onClick = { setup = !setup }) { Text("API key") }
-                    TextButton(onClick = onDismiss) { Text("Đóng") }
-                }
-                if (setup) {
+        Box(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(14.dp), contentAlignment = Alignment.BottomCenter) {
+            Box(Modifier.matchParentSize().clickable(remember { MutableInteractionSource() }, null, onClick = onDismiss))
+            AnimatedVisibility(
+                visibleState = shown,
+                enter = scaleIn(spring(dampingRatio = 0.7f, stiffness = 300f), 0.6f, TransformOrigin(0.5f, 1f)) +
+                    slideInVertically(spring(dampingRatio = 0.75f, stiffness = 300f)) { it / 3 } + fadeIn(),
+            ) {
+                val angle by auroraAngle(2)
+                Surface(
+                    modifier = Modifier.fillMaxWidth().fillMaxHeight(0.66f).drawWithContent {
+                        drawContent()
+                        // Viền cực quang chạy quanh khung.
+                        val shift = angle / 360f * size.width * 2
+                        drawRoundRect(
+                            Brush.linearGradient(Aurora, Offset(shift, 0f), Offset(shift + size.width, size.height), TileMode.Mirror),
+                            cornerRadius = CornerRadius(30.dp.toPx()),
+                            style = Stroke(2.dp.toPx()),
+                        )
+                    }.clickable(remember { MutableInteractionSource() }, null) {},
+                    shape = RoundedCornerShape(30.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            AuroraOrb(30.dp, fast = agentBusy)
+                            Spacer(Modifier.width(10.dp))
+                            Text("Trợ lý AI", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                            TextButton(onClick = { setup = !setup }) { Text("API key") }
+                            TextButton(onClick = onDismiss) { Text("Đóng") }
+                        }
+                if (setup) Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                     OutlinedTextField(
                         value = urlInput,
                         onValueChange = { urlInput = it },
@@ -144,16 +249,20 @@ fun AgentDialog(onDismiss: () -> Unit) {
                         enabled = keyInput.isNotBlank(),
                     ) { Text("Lưu") }
                 }
-                LazyColumn(
+                else LazyColumn(
                     state = list,
                     modifier = Modifier.weight(1f).fillMaxWidth().padding(vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (lines.isEmpty()) item {
-                        Text("Thử: “phát nhạc chill”, “bật Automix kiểu PC”, “hẹn giờ tắt 30 phút”.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Column {
+                            listOf("Gợi ý vài album buồn", "Mở album 1989 của Taylor Swift", "Phát nhạc chill", "Hẹn giờ tắt 30 phút").forEach { hint ->
+                                SuggestionChip(onClick = { input = hint; send() }, label = { Text(hint) })
+                            }
+                        }
                     }
                     items(lines) { line ->
-                        Box(Modifier.fillMaxWidth(), contentAlignment = if (line.mine) Alignment.CenterEnd else Alignment.CenterStart) {
+                        Column(Modifier.fillMaxWidth().animateItem(), horizontalAlignment = if (line.mine) Alignment.End else Alignment.Start) {
                             Text(
                                 line.text,
                                 color = MaterialTheme.colorScheme.onSurface,
@@ -161,15 +270,27 @@ fun AgentDialog(onDismiss: () -> Unit) {
                                     .background(if (line.mine) MaterialTheme.colorScheme.primary.copy(alpha = 0.25f) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
                                     .padding(horizontal = 14.dp, vertical = 9.dp),
                             )
+                            if (line.albums.isNotEmpty()) LazyRow(
+                                Modifier.padding(top = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                items(line.albums) { album ->
+                                    Column(Modifier.width(112.dp).clickable { openAlbum(album); onDismiss() }) {
+                                        AsyncImage(album.thumbnailUrl, album.title, Modifier.size(112.dp).clip(RoundedCornerShape(14.dp)), contentScale = ContentScale.Crop)
+                                        Text(album.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
+                                    }
+                                }
+                            }
                         }
                     }
-                    if (agentBusy) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                    if (agentBusy) item { TypingDots() }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = input,
                         onValueChange = { input = it },
                         modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(24.dp),
                         placeholder = { Text("Nhắn trợ lý…") },
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                         keyboardActions = KeyboardActions(onSend = { send() }),
@@ -177,9 +298,26 @@ fun AgentDialog(onDismiss: () -> Unit) {
                     )
                     TextButton(onClick = { send() }, enabled = !agentBusy) { Text("Gửi") }
                 }
+                    }
+                }
             }
         }
     }
+}
+
+private suspend fun findAlbums(actions: JSONArray?): List<BrowseItem> {
+    if (actions == null) return emptyList()
+    val found = mutableListOf<BrowseItem>()
+    for (i in 0 until minOf(actions.length(), 8)) {
+        val action = actions.optJSONObject(i) ?: continue
+        val type = action.optString("type")
+        val query = action.optString("query").trim()
+        if ((type != "albums" && type != "open_album") || query.isEmpty()) continue
+        val hits = YtMusicRepository.search(query, SearchFilter.ALBUMS).getOrNull()
+            ?.filterIsInstance<SearchResult.Browse>()?.map { it.item }.orEmpty()
+        found += hits.take(if (type == "albums") 4 else 1)
+    }
+    return found.distinctBy { it.browseId }.take(12)
 }
 
 private const val RULES = """Bạn là trợ lý trong app nghe nhạc BitChord. Trả lời ngắn gọn bằng ngôn ngữ của người dùng.
@@ -187,7 +325,9 @@ Chỉ trả về JSON: {"reply": "...", "actions": [...]}. Các action hợp l�
 {"type":"play","query":"tên bài ca sĩ"} phát ngay; {"type":"queue","query":"..."} thêm vào hàng chờ (tối đa 20);
 {"type":"pause"} {"type":"resume"} {"type":"next"} {"type":"previous"};
 {"type":"sleep","minutes":30} (0 là hủy);
-{"type":"set","name":"automix|pc_automix|motion|aurora","on":true}.
+{"type":"set","name":"automix|pc_automix|motion|aurora","on":true};
+{"type":"albums","query":"tên album hoặc chủ đề"} hiện danh sách album để chọn (khi người dùng nhờ gợi ý, hỏi về album; dùng nhiều lần nếu gợi ý nhiều album cụ thể);
+{"type":"open_album","query":"tên album ca sĩ"} mở luôn một album.
 Muốn làm playlist thì dùng một play rồi nhiều queue. Không tự bịa action khác; việc không làm được thì nói thẳng."""
 
 private fun ask(url: String, key: String, savedModel: String, history: List<Line>, playing: String): JSONObject {
@@ -306,6 +446,7 @@ private fun perform(actions: JSONArray?, controller: MediaController?): String {
             done += if (minutes > 0) "✓ Hẹn giờ tắt $minutes phút" else "✓ Hủy hẹn giờ"
             continue
         }
+        if (type == "albums" || type == "open_album") continue
         val player = controller ?: return "Chưa nối được trình phát, thử lại."
         // Service tự tìm bài theo searchQuery, giống lệnh giọng nói trên Android Auto.
         val item = MediaItem.Builder()

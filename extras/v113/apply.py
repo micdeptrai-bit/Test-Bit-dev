@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Hiệu ứng Motion toàn app (trừ trình phát) và trợ lý Gemini. Chạy sau cùng."""
-import pathlib, shutil, sys
+import pathlib, re, shutil, sys
 
 HERE = pathlib.Path(__file__).parent
 APP = pathlib.Path("app/src/main/java/com/music/bitchord")
@@ -153,3 +153,51 @@ s = s[:a] + """com.music.bitchord.ui.motion.LocalAgentButton.current?.let { agen
             }""" + s[b:]
 home.write_text(s, encoding="utf8")
 print("v113: ok")
+
+# Màn khoá: gộp hai viên nhỏ thành MỘT viên thuốc chia đôi, viền cực quang chung nhịp.
+dock = APP / "lockscreen/LockV3.kt"
+if dock.exists():
+    s = dock.read_text(encoding="utf8")
+    a = s.index("    Row(\n        Modifier.fillMaxWidth().padding(top = 14.dp),")
+    b = s.index("/** Chạm để chạy")
+    s = s[:a] + '''    val phase = com.music.bitchord.ui.motion.rememberAuroraPhase()
+    val capsule = androidx.compose.foundation.shape.RoundedCornerShape(50)
+    Box(Modifier.fillMaxWidth().padding(top = 14.dp), contentAlignment = androidx.compose.ui.Alignment.Center) {
+        Box(
+            Modifier.drawWithContent {
+                drawContent()
+                val shift = phase.value * size.width * 2f
+                drawRoundRect(
+                    androidx.compose.ui.graphics.Brush.linearGradient(
+                        com.music.bitchord.ui.motion.AuroraColors,
+                        androidx.compose.ui.geometry.Offset(shift, 0f),
+                        androidx.compose.ui.geometry.Offset(shift + size.width, size.height),
+                        androidx.compose.ui.graphics.TileMode.Repeated,
+                    ),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(size.height / 2f),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx()),
+                )
+            },
+        ) {
+            GlassSurface(glass = glass, shape = capsule, tint = 0.10f, showCover = false, modifier = Modifier.size(145.dp, 40.dp)) {
+                Row(Modifier.size(145.dp, 40.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    DockButton(glass, LockOptions.left, torchOn, ::run) { LockOptions.left = it; LockOptions.save(c) }
+                    Box(Modifier.size(1.dp, 22.dp).background(Color.White.copy(alpha = 0.35f)))
+                    DockButton(glass, LockOptions.right, torchOn, ::run) { LockOptions.right = it; LockOptions.save(c) }
+                }
+            }
+        }
+    }
+}
+
+''' + s[b:]
+    # bỏ lớp kính riêng của từng nửa
+    head = re.search(r"^        GlassSurface\(glass = glass, shape = [^\n]*Modifier\.size\(72\.dp, 40\.dp\)\) \{\n", s, re.M)
+    if not head:
+        sys.exit("::error::v113: không thấy nút dưới màn khoá")
+    end = s.index("\n        }\n", head.end())
+    inner = "".join(l[4:] + "\n" for l in s[head.end():end].split("\n"))
+    s = s[:head.start()] + inner + s[end + len("\n        }\n"):]
+    dock.write_text(s, encoding="utf8")
+    add_import(dock, "androidx.compose.ui.draw.drawWithContent")
+    print("v113 dock: ok")
