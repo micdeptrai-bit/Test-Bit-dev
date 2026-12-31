@@ -585,10 +585,42 @@ fun AgentDialog(onDismiss: () -> Unit) {
 
                 // Chế độ Google Search Grounding (Gemini gốc, streaming chữ chạy dần + nguồn thật)
                 if (useGoogleSearch) {
-                    val result = withContext(Dispatchers.IO) {
-                        askGeminiGoogleSearchStream(key, model, snapshot, baseHistory, image) { partial ->
-                            streamingText = partial
+                    val result = try {
+                        withContext(Dispatchers.IO) {
+                            askGeminiGoogleSearchStream(key, model, snapshot, baseHistory, image) { partial ->
+                                streamingText = partial
+                            }
                         }
+                    } catch (e: Exception) {
+                        if (!isQuotaError(e)) throw e
+                        streamingText = ""
+                        agentStatus = "Google Search hết lượt • Đang tra Wikipedia/DuckDuckGo…"
+                        val freeCards = withContext(Dispatchers.IO) {
+                            lookupInfo(displayText)
+                        }
+                        val fallbackReply = try {
+                            withContext(Dispatchers.IO) {
+                                askGeminiWithFreeSearchFallback(key, model, snapshot, baseHistory, image, freeCards) { partial ->
+                                    streamingText = partial
+                                }
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {
+                            streamingText = ""
+                            ""
+                        }.trim()
+                        val bodyText = when {
+                            fallbackReply.isNotBlank() -> fallbackReply
+                            freeCards.isNotEmpty() -> freeCards.joinToString("\n\n") { card ->
+                                val summary = card.snippet.ifBlank { card.url }
+                                "**${card.title}** (${card.source})\n$summary"
+                            }
+                            else -> "Chưa tìm thấy thông tin phù hợp trên nguồn miễn phí (Wikipedia/DuckDuckGo)."
+                        }
+                        val notice = "Google Search hết lượt → đã dùng nguồn miễn phí"
+                        val detailLine = e.message?.takeIf { it.isNotBlank() }?.let { "\n($it)" }.orEmpty()
+                        "$notice$detailLine\n\n$bodyText" to freeCards
                     }
                     streamingText = ""
                     lines += Line(
@@ -1503,7 +1535,7 @@ private fun lookupInfo(query: String): List<InfoCard> {
             }
         }
     }
-    if (results.isEmpty()) {
+    if (results.size < 4) {
         runCatching {
             val encoded = URLEncoder.encode(query, "UTF-8")
             val raw = httpGet("https://api.duckduckgo.com/?q=$encoded&format=json&no_html=1&skip_disambig=1")
@@ -1512,7 +1544,21 @@ private fun lookupInfo(query: String): List<InfoCard> {
             val heading = obj.optString("Heading").ifBlank { query }
             val absUrl = obj.optString("AbstractURL").trim()
             if (abs.isNotEmpty() && absUrl.isNotEmpty()) {
-                results += InfoCard(heading, abs, absUrl, obj.optString("AbstractSource").ifBlank { "Web" })
+                results += InfoCard(heading, abs, absUrl, obj.optString("AbstractSource").ifBlank { "DuckDuckGo" })
+            } else {
+                val related = obj.optJSONArray("RelatedTopics")
+                if (related != null) {
+                    for (i in 0 until related.length()) {
+                        if (results.size >= 4) break
+                        val item = related.optJSONObject(i) ?: continue
+                        val text = item.optString("Text").trim()
+                        val firstUrl = item.optString("FirstURL").trim()
+                        if (text.isNotEmpty() && firstUrl.isNotEmpty()) {
+                            val title = text.substringBefore(" - ").take(80).ifBlank { query }
+                            results += InfoCard(title, text, firstUrl, "DuckDuckGo")
+                        }
+                    }
+                }
             }
         }
     }
@@ -1654,6 +1700,54 @@ private fun askGeminiGoogleSearchStream(
     return rawBuilder.toString().trim() to infoCards.take(MAX_INFO_CARDS)
 }
 
+private fun askGeminiWithFreeSearchFallback(
+    key: String,
+    savedModel: String,
+    snapshot: String,
+    history: List<Line>,
+    image: AttachedImage?,
+    freeCards: List<InfoCard>,
+    onPartial: (String) -> Unit,
+): String {
+    val model = savedModel.removePrefix("models/").lowercase().replace(' ', '-').ifEmpty { "gemini-flash-latest" }
+    val facts = if (freeCards.isEmpty()) {
+        "Không có kết quả bổ sung từ Wikipedia/DuckDuckGo."
+    } else {
+        freeCards.joinToString("\n\n") { "[${it.source}] ${it.title}: ${it.snippet}" }
+    }
+    val system = "Bạn là trợ lý AI đa năng trong app BitChord. Google Search đang hết lượt nên hãy trả lời tự nhiên, chính xác bằng tiếng Việt (hoặc ngôn ngữ người dùng) dựa trên dữ liệu Wikipedia/DuckDuckGo miễn phí bên dưới và kiến thức sẵn có.\n\nDữ liệu tra cứu:\n$facts\n\nTrạng thái app:\n$snapshot"
+    val body = JSONObject()
+        .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
+        .put("contents", buildGeminiContents(history, image))
+
+    val rawBuilder = StringBuilder()
+    val exec: (String) -> Unit = { m ->
+        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$m:streamGenerateContent?alt=sse"
+        streamSse(endpoint, "x-goog-api-key", key, key, m, body) { data ->
+            if (data == "[DONE]") return@streamSse
+            runCatching {
+                val cand = JSONObject(data).optJSONArray("candidates")?.optJSONObject(0) ?: return@runCatching
+                val parts = cand.optJSONObject("content")?.optJSONArray("parts") ?: return@runCatching
+                for (i in 0 until parts.length()) {
+                    val p = parts.getJSONObject(i)
+                    if (!p.optBoolean("thought")) {
+                        rawBuilder.append(p.optString("text"))
+                    }
+                }
+                onPartial(rawBuilder.toString())
+            }
+        }
+    }
+    try {
+        exec(model)
+    } catch (e: Exception) {
+        if (!shouldFallback(e) || model == FALLBACK_MODEL) throw e
+        rawBuilder.setLength(0)
+        exec(FALLBACK_MODEL)
+    }
+    return rawBuilder.toString().trim()
+}
+
 private fun askStructuredStream(
     url: String,
     key: String,
@@ -1791,6 +1885,15 @@ private fun askOpenAiStream(
     return builder.toString()
 }
 
+private fun isQuotaError(e: Exception): Boolean {
+    val msg = e.message.orEmpty()
+    return msg.contains("HTTP 429") ||
+        msg.contains("hết lượt", ignoreCase = true) ||
+        msg.contains("quota", ignoreCase = true) ||
+        msg.contains("RESOURCE_EXHAUSTED", ignoreCase = true) ||
+        msg.contains("rate limit", ignoreCase = true)
+}
+
 private fun shouldFallback(e: Exception): Boolean {
     val msg = e.message.orEmpty()
     return e is SocketTimeoutException ||
@@ -1836,11 +1939,25 @@ private fun streamSse(
                 return
             }
             val raw = connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
-            val detail = runCatching { JSONObject(raw).getJSONObject("error").getString("message") }.getOrDefault("")
+            val detail = runCatching {
+                val errObj = JSONObject(raw).optJSONObject("error")
+                val msg = errObj?.optString("message").orEmpty().trim()
+                val status = errObj?.optString("status").orEmpty().trim()
+                when {
+                    msg.isNotEmpty() -> msg
+                    status.isNotEmpty() -> status
+                    else -> raw.trim()
+                }
+            }.getOrDefault(raw.trim())
+            val safeDetail = detail.replace(key, "***").trim().take(240)
             lastError = when (code) {
-                429 -> "HTTP 429 hết lượt, thử lại sau"
+                429 -> if (safeDetail.isNotEmpty()) {
+                    "HTTP 429 hết lượt ($model): $safeDetail"
+                } else {
+                    "HTTP 429 hết lượt, thử lại sau"
+                }
                 503 -> "HTTP 503 model $model đang quá tải"
-                else -> "lỗi HTTP $code (model $model) ${detail.replace(key, "***").take(200)}"
+                else -> "lỗi HTTP $code (model $model) $safeDetail"
             }
             if (code != 503) error(lastError)
         } finally {
