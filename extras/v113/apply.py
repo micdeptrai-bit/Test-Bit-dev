@@ -201,3 +201,109 @@ if dock.exists():
     dock.write_text(s, encoding="utf8")
     add_import(dock, "androidx.compose.ui.draw.drawWithContent")
     print("v113 dock: ok")
+
+# Màn khoá: kính bớt đục, thẻ và nút cùng theo thanh chỉnh "trong suốt ↔ đậm".
+card = APP / "lockscreen/LockCardGlass.kt"
+level = APP / "lockscreen/LockGlassLevel.kt"
+if card.exists() and level.exists():
+    edit(card, "liquidGlass(shape, surfaceTint = Color.Black.copy(alpha = 0.14f))",
+         "liquidGlass(shape, surfaceTint = Color.Black.copy(alpha = 0.02f + 0.20f * LockGlassLevel.value), blurScale = 0.10f + 1.20f * LockGlassLevel.value)")
+    s = level.read_text(encoding="utf8")
+    if s.count("0.55f") != 2:
+        sys.exit("::error::v113: không thấy mức kính mặc định")
+    level.write_text(s.replace("0.55f", "0.20f"), encoding="utf8")
+    print("v113 kính: ok")
+
+# Màn khoá: hiệu ứng chuyển bài mới "Đĩa than": bìa mới xoáy vào trong một vòng tròn rồi nở kín.
+act = APP / "lockscreen/LockScreenActivity.kt"
+if act.exists():
+    s = act.read_text(encoding="utf8")
+    s, n1 = re.subn(r"^([ \t]*)ZOOM\(R\.string\.lock_fx_zoom\),\n", lambda m: m[0] + m[1] + "VINYL(R.string.lock_fx_vinyl),\n", s, flags=re.M)
+    s, n2 = re.subn(r"^([ \t]*)TrackFx\.NONE -> Unit\n", lambda m: (
+        m[1] + "TrackFx.VINYL -> {\n"
+        + m[1] + "    val open = smoothstep((p - 0.35f) / 0.65f)\n"
+        + m[1] + "    val grow = smoothstep(p * 1.6f)\n"
+        + m[1] + "    rotationZ = -220f * rest * rest\n"
+        + m[1] + "    scaleX = 0.55f + 0.45f * grow\n"
+        + m[1] + "    scaleY = scaleX\n"
+        + m[1] + "    alpha = smoothstep(p * 3f)\n"
+        + m[1] + "    clip = true\n"
+        + m[1] + "    shape = androidx.compose.foundation.shape.GenericShape { area, _ ->\n"
+        + m[1] + "        val disc = minOf(area.width, area.height) * 0.48f\n"
+        + m[1] + "        val full = kotlin.math.hypot(area.width, area.height) * 0.52f\n"
+        + m[1] + "        val r = disc + (full - disc) * open\n"
+        + m[1] + "        addOval(androidx.compose.ui.geometry.Rect(area.width / 2f - r, area.height / 2f - r, area.width / 2f + r, area.height / 2f + r))\n"
+        + m[1] + "    }\n"
+        + m[1] + "}\n" + m[0]), s, flags=re.M)
+    if n1 != 1 or n2 != 1:
+        sys.exit(f"::error::v113: không chèn được hiệu ứng đĩa than ({n1}, {n2})")
+    s = s.replace("tween(durationMillis = 560, easing = FastOutSlowInEasing)",
+                  "tween(durationMillis = if (trackFx == TrackFx.VINYL) 1100 else 560, easing = FastOutSlowInEasing)")
+    act.write_text(s, encoding="utf8")
+    for f in ("values/strings.xml", "values-vi/strings.xml"):
+        x = pathlib.Path("app/src/main/res") / f
+        t = x.read_text(encoding="utf8")
+        if 'name="lock_fx_vinyl"' not in t:
+            x.write_text(t.replace("</resources>", '    <string name="lock_fx_vinyl">Đĩa than</string>\n</resources>'), encoding="utf8")
+    print("v113 đĩa than: ok")
+
+# Thanh nhạc màn khoá: thay vệt sáng bằng sóng cực quang khi chuyển bài và 10 giây cuối.
+plus = APP / "lockscreen/LockPlus.kt"
+if plus.exists():
+    s = plus.read_text(encoding="utf8")
+    mark = "/** Light sweep over the seek bar"
+    if s.count(mark) != 1:
+        sys.exit("::error::v113: không thấy hiệu ứng thanh nhạc cũ")
+    s = s[:s.index(mark)] + '''/** Sóng cực quang bùng ra từ đầu thanh khi đổi bài, lặp lại trong 10 giây cuối. */
+internal fun Modifier.lockMixSweep(title: String, positionMs: Long, durationMs: Long): Modifier = composed {
+    val burst = remember { Animatable(1f) }
+    val nearEnd = durationMs > 0L && durationMs - positionMs in 1L..10_000L
+    LaunchedEffect(title, nearEnd) {
+        do {
+            burst.snapTo(0f)
+            burst.animateTo(1f, tween(1800, easing = LinearEasing))
+        } while (nearEnd)
+    }
+    drawWithContent {
+        drawContent()
+        val v = burst.value
+        if (v < 1f) {
+            // thanh tua nằm giữa hai mốc thời gian
+            val left = size.width * 0.16f
+            val width = size.width - left * 2f
+            val mid = size.height / 2f
+            val head = left + width * (1f - (1f - v) * (1f - v))
+            val fade = if (v < 0.7f) 1f else (1f - v) / 0.3f
+            val colors = com.music.bitchord.ui.motion.AuroraColors
+            val brush = Brush.horizontalGradient(colors, startX = left, endX = left + width)
+            for (wave in 0..2) {
+                val path = androidx.compose.ui.graphics.Path()
+                var x = left
+                path.moveTo(x, mid)
+                while (x < head) {
+                    x = minOf(x + 6f, head)
+                    // cao nhất ngay sau đầu sóng, hai đầu áp sát thanh
+                    val tail = ((head - x) / (width * 0.45f)).coerceIn(0f, 1f)
+                    val swell = kotlin.math.sin(tail * Math.PI.toFloat())
+                    val y = mid + kotlin.math.sin(x / (9.dp.toPx() + wave * 5.dp.toPx()) - v * 22f + wave * 2f) *
+                        swell * (11 - wave * 3).dp.toPx()
+                    path.lineTo(x, y)
+                }
+                drawPath(path, brush, alpha = fade * (1f - wave * 0.25f), style = androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx()))
+            }
+            val centre = Offset(head, mid)
+            drawCircle(Brush.radialGradient(listOf(Color.White.copy(alpha = 0.9f * fade), Color.Transparent), centre, 14.dp.toPx()), 14.dp.toPx(), centre)
+            for (spark in 0..5) {
+                val angle = spark * 1.047f + v * 6f
+                val reach = (8f + 14f * ((v * 3f + spark * 0.17f) % 1f)).dp.toPx()
+                drawCircle(
+                    colors[spark % 4], 1.6f.dp.toPx(),
+                    Offset(head + kotlin.math.cos(angle) * reach, mid + kotlin.math.sin(angle) * reach), alpha = fade,
+                )
+            }
+        }
+    }
+}
+'''
+    plus.write_text(s, encoding="utf8")
+    print("v113 sóng thanh nhạc: ok")
