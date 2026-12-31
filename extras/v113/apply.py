@@ -307,8 +307,8 @@ internal fun Modifier.lockMixSweep(title: String, positionMs: Long, durationMs: 
             burst.snapTo(0f)
             sweep.snapTo(0f)
             kotlinx.coroutines.coroutineScope {
-                if (showWave) kotlinx.coroutines.launch { burst.animateTo(1f, tween(1850, easing = LinearEasing)) }
-                if (showSweep) kotlinx.coroutines.launch { sweep.animateTo(1f, tween(1450, easing = FastOutSlowInEasing)) }
+                if (showWave) launch { burst.animateTo(1f, tween(1850, easing = LinearEasing)) }
+                if (showSweep) launch { sweep.animateTo(1f, tween(1450, easing = FastOutSlowInEasing)) }
             }
         } while (nearEnd)
     }
@@ -415,4 +415,5 @@ internal fun Modifier.lockMixSweep(title: String, positionMs: Long, durationMs: 
 }
 '''
     plus.write_text(s, encoding="utf8")
+    add_import(plus, "kotlinx.coroutines.launch")
     print("v113 sóng thanh nhạc: ok")
