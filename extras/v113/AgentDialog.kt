@@ -101,6 +101,7 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.URLDecoder
 import java.net.URLEncoder
 import kotlin.math.max
 
@@ -511,6 +512,9 @@ fun AgentDialog(onDismiss: () -> Unit) {
     var urlInput by remember { mutableStateOf(prefs.getString("url", "").orEmpty()) }
     var keyInput by remember { mutableStateOf(prefs.getString("key", "").orEmpty()) }
     var modelInput by remember { mutableStateOf(prefs.getString("model", "").orEmpty()) }
+    var serperKeyInput by remember { mutableStateOf(prefs.getString("serper_key", "").orEmpty()) }
+    var tavilyKeyInput by remember { mutableStateOf(prefs.getString("tavily_key", "").orEmpty()) }
+    var braveKeyInput by remember { mutableStateOf(prefs.getString("brave_key", "").orEmpty()) }
     var googleSearchOn by remember { mutableStateOf(prefs.getBoolean("google_search", false)) }
     var setup by remember { mutableStateOf(keyInput.isBlank()) }
     var input by remember { mutableStateOf("") }
@@ -557,6 +561,9 @@ fun AgentDialog(onDismiss: () -> Unit) {
         val url = prefs.getString("url", "").orEmpty()
         val key = prefs.getString("key", "").orEmpty()
         val model = prefs.getString("model", "").orEmpty()
+        val serperKey = prefs.getString("serper_key", "").orEmpty().trim()
+        val tavilyKey = prefs.getString("tavily_key", "").orEmpty().trim()
+        val braveKey = prefs.getString("brave_key", "").orEmpty().trim()
         val useGoogleSearch = googleSearchOn && url.isBlank()
 
         val displayText = text.ifEmpty { "Phân tích hình ảnh này giúp mình." }
@@ -594,9 +601,9 @@ fun AgentDialog(onDismiss: () -> Unit) {
                     } catch (e: Exception) {
                         if (!isQuotaError(e)) throw e
                         streamingText = ""
-                        agentStatus = "Google Search hết lượt • Đang tra Wikipedia/DuckDuckGo…"
+                        agentStatus = "Google Search hết lượt • Đang tra nguồn thay thế…"
                         val freeCards = withContext(Dispatchers.IO) {
-                            lookupInfo(displayText)
+                            lookupInfo(displayText, serperKey, tavilyKey, braveKey)
                         }
                         val fallbackReply = try {
                             withContext(Dispatchers.IO) {
@@ -616,9 +623,14 @@ fun AgentDialog(onDismiss: () -> Unit) {
                                 val summary = card.snippet.ifBlank { card.url }
                                 "**${card.title}** (${card.source})\n$summary"
                             }
-                            else -> "Chưa tìm thấy thông tin phù hợp trên nguồn miễn phí (Wikipedia/DuckDuckGo)."
+                            else -> "Chưa tìm thấy thông tin phù hợp trên nguồn thay thế (Serper/Tavily/Brave/DuckDuckGo/Wikipedia)."
                         }
-                        val notice = "Google Search hết lượt → đã dùng nguồn miễn phí"
+                        val usedSources = freeCards.map { it.source }.distinct().joinToString(", ")
+                        val notice = if (usedSources.isNotEmpty()) {
+                            "Google Search hết lượt → đã dùng nguồn miễn phí ($usedSources)"
+                        } else {
+                            "Google Search hết lượt → đã dùng nguồn miễn phí"
+                        }
                         val detailLine = e.message?.takeIf { it.isNotBlank() }?.let { "\n($it)" }.orEmpty()
                         "$notice$detailLine\n\n$bodyText" to freeCards
                     }
@@ -673,7 +685,7 @@ fun AgentDialog(onDismiss: () -> Unit) {
                     if (webQueries.isNotEmpty()) {
                         agentStatus = "Đang tra thông tin…"
                         val cards = withContext(Dispatchers.IO) {
-                            webQueries.flatMap { lookupInfo(it) }.distinctBy { it.url }.take(MAX_INFO_CARDS)
+                            webQueries.flatMap { lookupInfo(it, serperKey, tavilyKey, braveKey) }.distinctBy { it.url }.take(MAX_INFO_CARDS)
                         }
                         allInfos += cards
                         val facts = if (cards.isEmpty()) "Không tìm thấy dữ liệu ngoài."
@@ -932,6 +944,38 @@ fun AgentDialog(onDismiss: () -> Unit) {
                                     label = { Text("Mã model (Gemini có thể để trống)") },
                                     singleLine = true,
                                 )
+                                Text(
+                                    "Nguồn tìm kiếm thay thế Google Search (tùy chọn — bỏ trống tự dùng DuckDuckGo & Wikipedia)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = cs.onSurface.copy(alpha = 0.7f),
+                                )
+                                OutlinedTextField(
+                                    value = serperKeyInput,
+                                    onValueChange = { serperKeyInput = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(18.dp),
+                                    label = { Text("Serper.dev API key (Google thật, 2500 lượt free)") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                )
+                                OutlinedTextField(
+                                    value = tavilyKeyInput,
+                                    onValueChange = { tavilyKeyInput = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(18.dp),
+                                    label = { Text("Tavily API key (1000 lượt/tháng free)") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                )
+                                OutlinedTextField(
+                                    value = braveKeyInput,
+                                    onValueChange = { braveKeyInput = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(18.dp),
+                                    label = { Text("Brave Search API key (tùy chọn)") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                )
                                 Spacer(Modifier.height(4.dp))
                                 Button(
                                     onClick = {
@@ -939,6 +983,9 @@ fun AgentDialog(onDismiss: () -> Unit) {
                                             .putString("url", urlInput.trim())
                                             .putString("key", keyInput.trim())
                                             .putString("model", modelInput.trim())
+                                            .putString("serper_key", serperKeyInput.trim())
+                                            .putString("tavily_key", tavilyKeyInput.trim())
+                                            .putString("brave_key", braveKeyInput.trim())
                                             .apply()
                                         setup = false
                                     },
@@ -1510,24 +1557,109 @@ private suspend fun findAlbums(actions: JSONArray?): List<BrowseItem> {
     return found.distinctBy { it.browseId }.take(MAX_ALBUMS_PER_TURN)
 }
 
-private fun lookupInfo(query: String): List<InfoCard> {
+private fun lookupInfo(
+    query: String,
+    serperKey: String = "",
+    tavilyKey: String = "",
+    braveKey: String = "",
+): List<InfoCard> {
     val results = mutableListOf<InfoCard>()
+    val encoded = URLEncoder.encode(query, "UTF-8")
+
+    // 1. Serper.dev (kết quả Google Search thật)
+    if (serperKey.isNotBlank()) {
+        runCatching {
+            val payload = JSONObject()
+                .put("q", query)
+                .put("hl", "vi")
+                .put("gl", "vn")
+                .put("num", 4)
+            val raw = httpPostJson(
+                "https://google.serper.dev/search",
+                payload,
+                mapOf("X-API-KEY" to serperKey),
+            )
+            val organic = JSONObject(raw).optJSONArray("organic")
+            if (organic != null) {
+                for (i in 0 until organic.length()) {
+                    if (results.size >= 4) break
+                    val obj = organic.optJSONObject(i) ?: continue
+                    val title = obj.optString("title").trim()
+                    val snippet = obj.optString("snippet").trim()
+                    val link = obj.optString("link").trim()
+                    if (title.isNotEmpty() && link.isNotEmpty()) {
+                        results += InfoCard(title, snippet, link, "Serper")
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Tavily Search API (tối ưu riêng cho AI)
+    if (results.isEmpty() && tavilyKey.isNotBlank()) {
+        runCatching {
+            val payload = JSONObject()
+                .put("api_key", tavilyKey)
+                .put("query", query)
+                .put("max_results", 4)
+                .put("include_answer", true)
+            val raw = httpPostJson("https://api.tavily.com/search", payload)
+            val obj = JSONObject(raw)
+            val items = obj.optJSONArray("results")
+            if (items != null) {
+                for (i in 0 until items.length()) {
+                    if (results.size >= 4) break
+                    val item = items.optJSONObject(i) ?: continue
+                    val title = item.optString("title").trim()
+                    val snippet = item.optString("content").trim().take(320)
+                    val url = item.optString("url").trim()
+                    if (title.isNotEmpty() && url.isNotEmpty()) {
+                        results += InfoCard(title, snippet, url, "Tavily")
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Brave Search API
+    if (results.isEmpty() && braveKey.isNotBlank()) {
+        runCatching {
+            val raw = httpGet(
+                "https://api.search.brave.com/res/v1/web/search?q=$encoded&count=4",
+                mapOf("X-Subscription-Token" to braveKey, "Accept" to "application/json"),
+            )
+            val items = JSONObject(raw).optJSONObject("web")?.optJSONArray("results")
+            if (items != null) {
+                for (i in 0 until items.length()) {
+                    if (results.size >= 4) break
+                    val item = items.optJSONObject(i) ?: continue
+                    val title = item.optString("title").trim()
+                    val snippet = item.optString("description").replace(Regex("<[^>]+>"), "").trim()
+                    val url = item.optString("url").trim()
+                    if (title.isNotEmpty() && url.isNotEmpty()) {
+                        results += InfoCard(title, snippet, url, "Brave Search")
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. DuckDuckGo HTML (miễn phí, không cần key, kết quả web thật)
+    if (results.isEmpty()) {
+        results += searchDuckDuckGoHtml(encoded)
+    }
+
+    // 5. Wikipedia (vi/en) bổ sung khi chưa đủ kết quả
     for (lang in listOf("vi", "en")) {
         if (results.size >= 4) break
         runCatching {
-            val encoded = URLEncoder.encode(query, "UTF-8")
             val api = "https://$lang.wikipedia.org/w/api.php?action=query&list=search&srsearch=$encoded&srlimit=2&utf8=1&format=json"
             val raw = httpGet(api)
             val arr = JSONObject(raw).getJSONObject("query").getJSONArray("search")
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
                 val title = obj.optString("title").trim()
-                val snippet = obj.optString("snippet")
-                    .replace(Regex("<[^>]+>"), "")
-                    .replace("&quot;", "\"")
-                    .replace("&amp;", "&")
-                    .replace("&#039;", "'")
-                    .trim()
+                val snippet = cleanHtmlText(obj.optString("snippet"))
                 if (title.isNotEmpty()) {
                     val pageUrl = "https://$lang.wikipedia.org/wiki/${URLEncoder.encode(title.replace(' ', '_'), "UTF-8")}"
                     results += InfoCard(title, snippet, pageUrl, "Wikipedia (${lang.uppercase()})")
@@ -1535,9 +1667,10 @@ private fun lookupInfo(query: String): List<InfoCard> {
             }
         }
     }
+
+    // 6. DuckDuckGo Instant Answer API (fallback cuối)
     if (results.size < 4) {
         runCatching {
-            val encoded = URLEncoder.encode(query, "UTF-8")
             val raw = httpGet("https://api.duckduckgo.com/?q=$encoded&format=json&no_html=1&skip_disambig=1")
             val obj = JSONObject(raw)
             val abs = obj.optString("AbstractText").trim()
@@ -1564,6 +1697,47 @@ private fun lookupInfo(query: String): List<InfoCard> {
     }
     return results.distinctBy { it.url }.take(4)
 }
+
+private fun cleanHtmlText(raw: String): String = raw
+    .replace(Regex("<[^>]+>"), "")
+    .replace("&quot;", "\"")
+    .replace("&amp;", "&")
+    .replace("&#039;", "'")
+    .replace("&#x27;", "'")
+    .replace("&lt;", "<")
+    .replace("&gt;", ">")
+    .replace("&nbsp;", " ")
+    .replace(Regex("\\s+"), " ")
+    .trim()
+
+private fun searchDuckDuckGoHtml(encodedQuery: String): List<InfoCard> = runCatching {
+    val html = httpGet(
+        "https://html.duckduckgo.com/html/?q=$encodedQuery",
+        mapOf("Accept" to "text/html", "Accept-Language" to "vi-VN,vi;q=0.9,en;q=0.8"),
+    )
+    if (html.isBlank()) return@runCatching emptyList()
+    val out = mutableListOf<InfoCard>()
+    val linkRegex = Regex("""class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>""", setOf(RegexOption.DOT_MATCHES_ALL))
+    val snippetRegex = Regex("""class="result__snippet"[^>]*>(.*?)</(?:a|div)>""", setOf(RegexOption.DOT_MATCHES_ALL))
+    val links = linkRegex.findAll(html).take(4).toList()
+    val snippets = snippetRegex.findAll(html).take(4).toList()
+    links.forEachIndexed { idx, match ->
+        val rawHref = match.groupValues[1].replace("&amp;", "&")
+        val targetUrl = when {
+            rawHref.contains("uddg=") -> runCatching {
+                URLDecoder.decode(rawHref.substringAfter("uddg=").substringBefore("&"), "UTF-8")
+            }.getOrDefault(rawHref)
+            rawHref.startsWith("//") -> "https:$rawHref"
+            else -> rawHref
+        }
+        val title = cleanHtmlText(match.groupValues[2])
+        val snippet = snippets.getOrNull(idx)?.groupValues?.get(1)?.let(::cleanHtmlText).orEmpty()
+        if (title.isNotEmpty() && targetUrl.startsWith("http")) {
+            out += InfoCard(title, snippet, targetUrl, "DuckDuckGo")
+        }
+    }
+    out
+}.getOrDefault(emptyList())
 
 private const val RULES = """Bạn là trợ lý AI đa năng thông minh tích hợp trong app nghe nhạc BitChord.
 Bạn hiểu toàn bộ trạng thái app được cung cấp và có thể trả lời MỌI chủ đề (kiến thức, khoa học, công nghệ, học tập, đời sống, hình ảnh...), không chỉ âm nhạc.
@@ -1949,7 +2123,7 @@ private fun streamSse(
                     else -> raw.trim()
                 }
             }.getOrDefault(raw.trim())
-            val safeDetail = detail.replace(key, "***").trim().take(240)
+            val safeDetail = detail.replace(key, "***").trim().take(600)
             lastError = when (code) {
                 429 -> if (safeDetail.isNotEmpty()) {
                     "HTTP 429 hết lượt ($model): $safeDetail"
@@ -1967,13 +2141,34 @@ private fun streamSse(
     error(lastError.ifBlank { "lỗi kết nối model $model" })
 }
 
-private fun httpGet(endpoint: String): String {
+private fun httpGet(endpoint: String, headers: Map<String, String> = emptyMap()): String {
     val connection = URL(endpoint).openConnection() as HttpURLConnection
     try {
         connection.requestMethod = "GET"
         connection.connectTimeout = 8_000
         connection.readTimeout = 10_000
         connection.setRequestProperty("User-Agent", "BitChord/1.0 (Android)")
+        headers.forEach { (k, v) -> connection.setRequestProperty(k, v) }
+        val code = connection.responseCode
+        if (code !in 200..299) return ""
+        return connection.inputStream.bufferedReader().use { it.readText() }
+    } finally {
+        connection.disconnect()
+    }
+}
+
+private fun httpPostJson(endpoint: String, body: JSONObject, headers: Map<String, String> = emptyMap()): String {
+    val connection = URL(endpoint).openConnection() as HttpURLConnection
+    try {
+        connection.requestMethod = "POST"
+        connection.connectTimeout = 8_000
+        connection.readTimeout = 12_000
+        connection.doOutput = true
+        connection.setRequestProperty("Content-Type", "application/json")
+        connection.setRequestProperty("Accept", "application/json")
+        connection.setRequestProperty("User-Agent", "BitChord/1.0 (Android)")
+        headers.forEach { (k, v) -> connection.setRequestProperty(k, v) }
+        connection.outputStream.use { it.write(body.toString().toByteArray()) }
         val code = connection.responseCode
         if (code !in 200..299) return ""
         return connection.inputStream.bufferedReader().use { it.readText() }
